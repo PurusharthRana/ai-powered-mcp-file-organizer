@@ -325,6 +325,8 @@ def _compute_plan_digest(plan: dict[str, object]) -> str:
         "required_directories": plan["required_directories"],
         "conflicts": plan["conflicts"],
         "total_files_to_move": plan["total_files_to_move"],
+        "duplicate_groups": plan["duplicate_groups"],
+        "duplicate_group_count": plan["duplicate_group_count"],
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
@@ -425,14 +427,25 @@ def validate_plan_for_execution(
 
     current_snapshot = _snapshot_moves_state(root, moves)
     stored_snapshot = str(plan.get("source_snapshot", ""))
-    if not stored_snapshot or not hmac.compare_digest(current_snapshot, stored_snapshot):
+
+    if not stored_snapshot or not hmac.compare_digest(
+        current_snapshot, stored_snapshot
+    ):
         raise PlanValidationError(
             f"Plan '{cleaned_id}' is stale: sandbox-downloads changed since preview."
+        )
+
+    # Revalidate duplicate information
+    if _get_plan_duplicates(moves) != plan["duplicate_groups"]:
+        raise PlanValidationError(
+            "Duplicate information has changed. "
+            "Generate a new organization preview."
         )
 
     if require_approved:
         approval_source = str(plan.get("approval_source", ""))
         approved_digest = str(plan.get("approved_digest", ""))
+
         if (
             status != "approved"
             or approval_source not in TRUSTED_APPROVAL_SOURCES
@@ -444,7 +457,6 @@ def validate_plan_for_execution(
             )
 
     return plan
-
 
 def record_trusted_approval(
     plan_id: str,
@@ -473,6 +485,43 @@ def record_trusted_approval(
     plan["approval_source"] = approval_source
     return deepcopy(plan)
 
+def _build_approval_message(plan: dict) -> str:
+    lines = [
+        f"Approve moving {plan['total_files_to_move']} file(s)?",
+        "",
+        "PROPOSED MOVES:"
+    ]
+
+    for move in plan["moves"]:
+        lines.append(
+            f"{move['source']} -> {move['destination']}"
+        )
+
+    groups = plan["duplicate_groups"]
+
+    if groups:
+        lines.append("\nWARNING: DUPLICATE CONTENT DETECTED")
+
+        for i, group in enumerate(groups, start=1):
+            lines.append(f"\nDuplicate group {i}:")
+
+            for path in group["paths"]:
+                lines.append(f"  - {path}")
+
+        lines.append(
+            "\nAll copies will be preserved. "
+            "No files will be automatically deleted."
+        )
+    else:
+        lines.append("\nNo relevant duplicates detected.")
+
+    lines.extend([
+        "",
+        f"Plan ID: {plan['plan_id']}",
+        f"Digest: {plan['plan_digest']}"
+    ])
+
+    return "\n".join(lines)
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 def list_files() -> list[str]:
@@ -583,7 +632,31 @@ def find_duplicates() -> dict[str, object]:
         "unreadable_files": unreadable_files,
     }
 
+def _get_plan_duplicates(moves: list[dict]) -> list[dict]:
+    duplicate_report = find_duplicates()
 
+    planned_sources = {
+        move["source"] for move in moves
+    }
+
+    relevant_groups = []
+
+    for group in duplicate_report["duplicates"]:
+        paths = [
+            file["relative_path"]
+            for file in group["files"]
+        ]
+
+        if any(path in planned_sources for path in paths):
+            relevant_groups.append({
+                "sha256": group["sha256"],
+                "paths": sorted(paths)
+            })
+
+    return sorted(
+        relevant_groups,
+        key=lambda group: group["sha256"]
+    )
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 def categorize_files() -> list[dict[str, str]]:
@@ -676,6 +749,7 @@ def preview_organization(
         if not parent_dir.exists():
             required_dirs.add(dest_rel.parent.as_posix())
 
+    duplicate_groups = _get_plan_duplicates(moves)
     plan_id = str(uuid4())
     created_at = time.time()
     plan: dict[str, object] = {
@@ -683,6 +757,8 @@ def preview_organization(
         "status": "pending",
         "created_at": created_at,
         "expires_at": created_at + PLAN_TTL_SECONDS,
+        "duplicate_groups": duplicate_groups,
+        "duplicate_group_count": len(duplicate_groups),
         "moves": moves,
         "required_directories": sorted(required_dirs),
         "conflicts": conflicts,
@@ -794,11 +870,7 @@ async def execute_organization(
 
         try:
             elicitation = await ctx.elicit(
-                message=(
-                    f"Approve moving {plan['total_files_to_move']} file(s)?\n"
-                    f"Plan ID: {plan['plan_id']}\n"
-                    f"Digest: {plan['plan_digest']}"
-                ),
+                message=_build_approval_message(plan),
                 schema=PlanApprovalConfirmation,
             )
         except Exception as exc:
