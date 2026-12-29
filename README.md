@@ -1,6 +1,6 @@
 # AI-Powered MCP File Organizer
 
-An AI-powered filesystem automation server built using Python, Model Context Protocol (MCP) and Google Gemini. It organizes files using hybrid classification, detects duplicate content and provides controlled file operations through human approval, plan validation, activity logging, rollback and Undo.
+An AI-powered filesystem automation server built using Python, Model Context Protocol (MCP) and Google Gemini. It organizes files using hybrid classification, detects duplicate content and provides controlled file operations through duplicate-aware human approval, plan validation, activity logging, rollback and Undo.
 
 ## Overview
 
@@ -14,9 +14,9 @@ The server exposes **13 MCP tools** and operates within a dedicated `sandbox-dow
 - **Rule-based classification:** Categorize files using predefined extension mappings.
 - **AI-powered classification:** Use Gemini to classify unfamiliar or missing extensions based on filenames, with response validation, in-memory caching and fallback to `Others`.
 - **Duplicate detection:** Identify identical non-empty files using chunk-based SHA-256 hashing without deleting or modifying them.
-- **Organization preview:** Generate a movement plan, required directories and destination conflicts without moving files.
-- **Human-in-the-loop approval:** Request explicit confirmation through MCP elicitation before executing organization or Undo operations.
-- **Plan validation:** Use unique plan IDs, SHA-256 digests, five-minute expiry and filesystem metadata snapshots to detect stale or modified organization plans.
+- **Duplicate-aware organization preview:** Generate a movement plan, required directories, destination conflicts and relevant duplicate groups with their SHA-256 hashes and file paths without moving files.
+- **Human-in-the-loop approval:** Request explicit confirmation through MCP elicitation before executing organization or Undo operations. Display proposed movements and duplicate warnings directly on the organization approval screen.
+- **Plan validation:** Use unique plan IDs, SHA-256 digests, five-minute expiry, filesystem metadata snapshots and duplicate revalidation to detect stale or modified organization plans.
 - **Controlled file movement:** Validate paths, check destination conflicts and attempt rollback if execution fails.
 - **Persistent activity logging:** Record successful organization and Undo operations in a JSON activity log.
 - **Undo:** Restore the latest eligible organization operation after verifying file hashes, destination availability and human approval.
@@ -50,7 +50,9 @@ flowchart TD
     S --> F[Authorized Sandbox]
     S --> R[Rule-based Classifier]
     S --> G[Gemini API - Optional]
-    S --> P[Plan Validation and Approval]
+    S --> D[SHA-256 Duplicate Detection]
+    D --> P[Plan Validation and Approval]
+    S --> P
     P --> F
     S --> L[JSON Activity Log]
     L --> N[Undo Workflow]
@@ -69,6 +71,7 @@ ai-powered-mcp-file-organizer/
 │   │   └── test_server.py
 │   └── activity_log.json       # Generated at runtime
 ├── sandbox-downloads/         # Authorized filesystem root
+├── screenshots/               # Project demonstrations
 ├── .env.example
 ├── .gitignore
 ├── requirements.txt
@@ -178,10 +181,10 @@ Host configuration formats and elicitation support vary. If the host cannot requ
 | `categorize_files()` | Categorize files using extension rules |
 | `intelligent_categorize_files()` | Use rules and optional Gemini classification |
 | `find_duplicates()` | Identify duplicate non-empty file content |
-| `preview_organization(use_ai=False)` | Generate a proposed organization plan |
+| `preview_organization(use_ai=False)` | Generate a proposed organization plan with relevant duplicate groups |
 | `get_plan_status(plan_id)` | Retrieve plan status and metadata |
 | `reject_organization_plan(plan_id)` | Cancel a pending or approved plan |
-| `execute_organization(plan_id, expected_digest)` | Execute a validated plan after trusted approval |
+| `execute_organization(plan_id, expected_digest)` | Execute a validated plan after duplicate-aware trusted human approval |
 | `get_activity_log(limit=100)` | Retrieve recent activity events, newest first |
 | `preview_undo()` | Preview reversal of the latest eligible operation |
 | `undo_last_operation(undo_id, expected_digest)` | Restore files after validation and explicit approval |
@@ -216,11 +219,17 @@ photo.jpg       -> Images/photo.jpg
 expenses.xlsx   -> Spreadsheets/expenses.xlsx
 ```
 
-The preview returns a plan ID, plan digest, expiry time, moves and conflicts. No files are moved at this stage.
+The preview returns a plan ID, plan digest, expiry time, moves, conflicts and relevant duplicate groups with their SHA-256 hashes and relative file paths. No files are moved at this stage.
 
 ### 2. Approve and execute
 
-Call `execute_organization` with the exact `plan_id` and `plan_digest` from the preview (pass the digest as `expected_digest`). In the elicitation dialog, confirm the operation and enter the exact plan ID. Conflicting, expired, modified or unapproved plans are rejected.
+Call `execute_organization` with the exact `plan_id` and `plan_digest` from the preview (pass the digest as `expected_digest`).
+
+The elicitation dialog displays proposed file movements, duplicate content warnings, relevant duplicate groups, plan ID and plan digest. Users can review this information before approving or rejecting the organization plan.
+
+Confirm the operation and enter the exact plan ID. Conflicting, expired, modified or unapproved plans are rejected. Duplicate information is revalidated before execution to detect changes since the preview.
+
+All duplicate copies are preserved, and no files are automatically deleted.
 
 ### 3. Inspect activity
 
@@ -237,7 +246,9 @@ Call `preview_undo()` to obtain an Undo ID and digest. Call `undo_last_operation
 | Authorized sandbox | Restrict operations to the configured directory |
 | Path validation | Reject traversal, absolute paths and unsafe symbolic links during movement |
 | Human approval | Prevent the model from granting its own approval through tool arguments |
-| Plan digest | Detect changes to planned operations |
+| Duplicate-aware approval | Display duplicate groups and file paths before authorizing movements |
+| Plan digest | Detect changes to planned operations and duplicate information |
+| Duplicate revalidation | Detect changes in relevant duplicate groups before execution |
 | Metadata snapshot | Detect source size, modification time and destination-existence changes |
 | Plan expiry | Limit the lifetime of pending plans to 300 seconds |
 | Destination checks | Avoid overwriting existing files during normal execution |
@@ -258,9 +269,9 @@ python -m unittest discover -s mcp-file-organizer/tests -v
 
 The test suite covers scanning, categorization, organization previews, destination conflicts, plan expiry, digest validation, trusted approval, elicitation and repeated execution protection. The extended tests target duplicate detection, mocked Gemini responses, activity logging, Undo and simulated rollback failures.
 
-Use temporary sandboxes and isolated activity logs to avoid modifying demonstration files. Mock external API calls to avoid consuming Gemini quota.
+All 37 existing unit tests passed after integrating duplicate-aware approval. Duplicate groups in organization previews and duplicate warnings in the human approval popup have also been manually verified.
 
-## Project Demonstration
+Use temporary sandboxes and isolated activity logs to avoid modifying demonstration files. Mock external API calls to avoid consuming Gemini quota.
 
 ## Project Demonstration
 
@@ -273,10 +284,10 @@ Use temporary sandboxes and isolated activity logs to avoid modifying demonstrat
 ### 3. SHA-256 Duplicate Detection
 ![Duplicate Detection](screenshots/duplicate-detection.png)
 
-### 4. Organization Preview
+### 4. Duplicate-Aware Organization Preview
 ![Organization Preview](screenshots/organization-preview.png)
 
-### 5. Human-in-the-Loop Approval
+### 5. Duplicate-Aware Human-in-the-Loop Approval
 ![Human Approval](screenshots/human-approval.png)
 
 ### 6. Successful Organization Execution
@@ -295,7 +306,9 @@ Use temporary sandboxes and isolated activity logs to avoid modifying demonstrat
 - Undo depends on successfully recorded activity events and unchanged file contents; legacy entries without hashes are skipped.
 - Organization may succeed even if activity logging fails. Such an operation may not be available for Undo.
 - Rollback is best-effort, not a crash-safe filesystem transaction. Concurrent modifications and cross-platform filesystem edge cases require further hardening.
-- Future improvements include durable transactional logging, concurrency controls, stronger filesystem isolation, configurable categories and a graphical interface.
+- Duplicate detection currently informs the user during approval, but individual duplicate files cannot yet be selectively approved or skipped.
+- Approval message formatting depends on the MCP client's rendering capabilities.
+- Future improvements include selective duplicate organization, dedicated duplicate-aware approval tests, durable transactional logging, concurrency controls, stronger filesystem isolation, configurable categories and a graphical interface.
 
 ## Author
 
